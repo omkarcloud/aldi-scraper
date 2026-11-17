@@ -34,3 +34,21 @@ ALDI_BULK_WORKERS = 6                  # parallel product reads in /products/det
 
 def aldi_proxy(country=None):
     return os.environ.get("ALDI_PROXY") or None
+
+
+# ---- added by the sync: defaults for a direct run ----
+def aldi_always_proxy(country=None):
+    return None
+
+
+def aldi_fallback_exits(country=None):
+    return ()
+
+
+def aldi_fallback_proxy(country=None, step=None):
+    return None
+
+
+def gateway_exit(exit=None):
+    return None
+

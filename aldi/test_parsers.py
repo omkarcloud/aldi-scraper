@@ -12,6 +12,7 @@ import pytest
 
 from aldi import categories, fetch, parsers, refs, schemas
 from schema_fields import load_query
+from scraper_utils.testing import hosted_only
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
@@ -341,3 +342,85 @@ def test_classify():
         fetch.classify(503, "upstream down", "u")
     with pytest.raises(fetch.AldiUpstreamError):
         fetch.classify(422, '{"errors":[{"status":422,"code":"3305","message":"Stock availability check failed"}]}', "u")
+
+
+# ---- egress: own IP -> the shop country's gateway exit -> residential ------------------
+
+@hosted_only
+def test_block_fallback_walks_gateway_then_residential(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "ALDI_PROXY_ALWAYS", False)
+    monkeypatch.setattr(config, "ALDI_FALLBACK_PROXY", True)
+    monkeypatch.setattr(config, "ALDI_GATEWAY_EXITS", {"gb": "gateway:gb", "ie": "gateway:gb", "de": "gateway:de"})
+    monkeypatch.setattr(config, "ALDI_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(config, "residential_proxy", lambda country, states=None: f"http://resi-{country}:1")
+    monkeypatch.setattr(fetch.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(fetch, "_blocked_until", {})
+    monkeypatch.setattr(fetch, "_blocked_step", {})
+    assert config.aldi_fallback_exits("gb") == ["gateway:gb", "gb"] and config.aldi_fallback_exits("ie") == ["gateway:gb", "ie"]
+    assert config.aldi_fallback_exits("au") == ["au"]              # not in the map: straight to residential
+    assert config.aldi_fallback_proxy("ie") == "gateway:gb" and config.aldi_fallback_proxy("ie", 2) == "http://resi-ie:1"
+    assert config.aldi_always_proxy("gb") is None
+
+    exits, answers = [], {}
+
+    class Resp:
+        def __init__(self, status):
+            self.status_code, self.text = status, '{"data": []}' if status == 200 else ""
+
+    class Sess:
+        def __init__(self, exit):
+            self.exit = exit
+
+        def get(self, url, **kw):
+            exits.append(self.exit)
+            status = answers.get(self.exit, 200)
+            if isinstance(status, Exception):
+                raise status
+            return Resp(status)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fetch.egress, "new_session", lambda exit, impersonate=None: Sess(exit))
+    monkeypatch.setattr(fetch._local, "sessions", {}, raising=False)
+    # healthy: the server's own IP, no fallback
+    assert fetch.api("uk", "/x") == {"data": []} and exits == [None]
+    # the own IP is refused: the retry and the next calls of that shop ride its gateway; another shop stays direct
+    del exits[:]
+    answers[None] = 403
+    assert fetch.api("uk", "/x") == {"data": []} and exits == [None, "gateway:gb"]
+    assert fetch.api("uk", "/x") == {"data": []} and exits[-1] == "gateway:gb" and fetch._blocked_step["uk"] == 1
+    answers.pop(None)
+    del exits[:]
+    assert fetch.api("de", "/x") == {"data": []} and exits == [None]
+    # the gateway fails without a refusal: the call's last attempt rides residential, the next call the gateway again
+    del exits[:]
+    answers["gateway:gb"] = RuntimeError("gateway timeout")
+    assert fetch.api("uk", "/x") == {"data": []} and exits == ["gateway:gb", "gateway:gb", "http://resi-gb:1"]
+    assert fetch._blocked_step["uk"] == 1
+    # the gateway is refused: residential for the cooldown
+    del exits[:]
+    answers["gateway:gb"] = 429
+    assert fetch.api("uk", "/x") == {"data": []} and exits == ["gateway:gb", "http://resi-gb:1"]
+    assert fetch.api("uk", "/x") == {"data": []} and exits[-1] == "http://resi-gb:1" and fetch._blocked_step["uk"] == 2
+    # the cooldown over: back on the own IP
+    del exits[:]
+    answers.clear()
+    fetch._blocked_until.clear()
+    assert fetch.api("uk", "/x") == {"data": []} and exits == [None]
+    # a shop without a gateway (and every shop with an empty map): straight to residential, as before 2026-11-11
+    del exits[:]
+    answers[None] = 403
+    assert fetch.api("au", "/x") == {"data": []} and exits == [None, "http://resi-au:1"]
+    fetch._blocked_until.clear()
+    # ALDI_PROXY_ALWAYS: "gateway" = the shop's gateway for every call (residential where it has none), True = residential
+    del exits[:]
+    answers.clear()
+    monkeypatch.setattr(config, "ALDI_PROXY_ALWAYS", "gateway")
+    assert fetch.api("ie", "/x") == {"data": []} and fetch.api("au", "/x") == {"data": []}
+    assert exits == ["gateway:gb", "http://resi-au:1"]
+    monkeypatch.setattr(config, "ALDI_PROXY_ALWAYS", True)
+    assert config.aldi_always_proxy("gb") == "http://resi-gb:1"
+    for country in list(fetch._local.sessions):
+        fetch._drop_session(country)
